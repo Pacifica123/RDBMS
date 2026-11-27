@@ -1,15 +1,5 @@
-# Differential tests
+# Сквозная проверка SQL и CLI
 
-Этот каталог зарезервирован для будущих differential tests.
+Из корня workspace выполните `python -B tests/differential/cli.py -v`. Нужны Cargo и Python с модулем sqlite3. Скрипт собирает CLI без сети и открывает временные базы отдельными процессами.
 
-Идея: сравнивать поддержанный SQL subset с SQLite или PostgreSQL там, где semantics совпадает.
-
-На текущем этапе сравнивать можно только маленькие сценарии:
-
-- `CREATE TABLE`;
-- `INSERT INTO ... VALUES ...`;
-- `SELECT *`;
-- `SELECT column list`;
-- `WHERE column = literal`.
-
-Нельзя сравнивать поведение, которого RDBMS пока не обещает: full SQL NULL semantics, joins, transactions, constraints, type coercion.
+Сценарий с повторяющимися ключами сравнивает результаты с SQLite до и после split, UPDATE, DELETE и повторной вставки. Остальные проверки охватывают аварийное состояние data/WAL, атомарность при ошибке посреди оператора, блокировку второго CLI, ввод из файла и stdin, размеры WAL. Для сравнения используются запросы с одинаковой семантикой равенства, порядок выдачи без ORDER BY игнорируется.

@@ -1,4 +1,4 @@
-//! Minimal SQL subset for the Stage 9 storage stack.
+//! SQL parser and executor for the local storage engine.
 //!
 //! This crate intentionally implements a very small SQL-facing layer over
 //! `rdbms_tx::TransactionalStore`. It is not a full SQL parser, binder or
@@ -6,7 +6,9 @@
 //!
 //! ```text
 //! CREATE TABLE name (column TYPE, ...)
-//! INSERT INTO name VALUES (literal, ...)
+//! INSERT INTO name VALUES (literal, ...) [, (literal, ...) ...]
+//! UPDATE name SET column = literal [WHERE column = literal]
+//! DELETE FROM name [WHERE column = literal]
 //! CREATE INDEX name ON table(column)
 //! LOAD EXTENSION stdlib
 //! SELECT function(literal, ...)
@@ -18,7 +20,7 @@ use rdbms_catalog::{ColumnDef, RelationInfo};
 use rdbms_core::{ColumnInfo, DbError, DbResult, ExecResult, Value};
 use rdbms_extension::{builtin_extension_descriptor, registry_from_installed_extensions};
 use rdbms_index::IndexKey;
-use rdbms_tx::TransactionalStore;
+use rdbms_tx::{Transaction, TransactionalStore};
 use rdbms_vfs::VfsFile;
 
 const SQL_ROW_MAGIC: &[u8; 4] = b"RDBR";
@@ -44,6 +46,31 @@ pub enum Statement {
         table: String,
         /// Literal values in table-column order.
         values: Vec<Value>,
+    },
+    /// Multi-row INSERT, committed as one statement.
+    InsertMany {
+        /// Target table.
+        table: String,
+        /// Row literals in table-column order.
+        rows: Vec<Vec<Value>>,
+    },
+    /// Change one column of all matching rows.
+    Update {
+        /// Target table.
+        table: String,
+        /// Column to change.
+        column: String,
+        /// New literal.
+        value: Value,
+        /// Optional equality predicate.
+        selection: Option<Selection>,
+    },
+    /// Delete all matching rows.
+    Delete {
+        /// Target table.
+        table: String,
+        /// Optional equality predicate.
+        selection: Option<Selection>,
     },
     /// `CREATE INDEX name ON table(column)`.
     CreateIndex {
@@ -118,15 +145,30 @@ pub fn execute<F: VfsFile>(
         ));
     }
 
+    store.check_ready()?;
     match parse_statement(sql)? {
         Statement::CreateTable { name, columns } => {
             store.create_table_autocommit(name, columns)?;
             Ok(ExecResult::StatementComplete { rows_affected: 0 })
         }
-        Statement::Insert { table, values } => execute_insert(store, &table, values),
-        Statement::CreateIndex { name, table, column } => {
-            execute_create_index(store, &name, &table, &column)
+        Statement::Insert { table, values } => {
+            execute_insert(store, &table, std::iter::once(values))
         }
+        Statement::InsertMany { table, rows } => execute_insert(store, &table, rows),
+        Statement::Update {
+            table,
+            column,
+            value,
+            selection,
+        } => execute_change(store, &table, selection.as_ref(), Some((column, value))),
+        Statement::Delete { table, selection } => {
+            execute_change(store, &table, selection.as_ref(), None)
+        }
+        Statement::CreateIndex {
+            name,
+            table,
+            column,
+        } => execute_create_index(store, &name, &table, &column),
         Statement::LoadExtension { name } => execute_load_extension(store, &name),
         Statement::SelectFunction { name, args } => execute_select_function(store, &name, &args),
         Statement::Select {
@@ -292,31 +334,88 @@ fn execute_select_function<F: VfsFile>(
 fn execute_insert<F: VfsFile>(
     store: &mut TransactionalStore<F>,
     table: &str,
-    values: Vec<Value>,
+    rows: impl IntoIterator<Item = Vec<Value>>,
 ) -> DbResult<ExecResult> {
     let relation = lookup_relation(store, table)?.clone();
-    let values = coerce_values(&relation.columns, values)?;
-    let bytes = encode_row(&values)?;
-    let index_relations: Vec<RelationInfo> = store
+    let indexes = table_indexes(store, &relation)?;
+    let mut tx = store.begin()?;
+    let mut rows_affected = 0;
+    for row in rows {
+        let values = coerce_values(&relation.columns, row)?;
+        insert_indexed(&mut tx, &relation, &indexes, &values)?;
+        rows_affected += 1;
+    }
+    tx.commit()?;
+    Ok(ExecResult::StatementComplete { rows_affected })
+}
+
+fn table_indexes<F: VfsFile>(
+    store: &TransactionalStore<F>,
+    relation: &RelationInfo,
+) -> DbResult<Vec<(rdbms_core::RelationId, usize)>> {
+    store
         .catalog()
         .indexes_on_table(relation.id)
         .into_iter()
-        .cloned()
-        .collect();
+        .map(|r| {
+            let index = r
+                .index_storage()
+                .ok_or(DbError::InternalInvariant("expected index metadata"))?;
+            Ok((r.id, resolve_column_index(relation, index.column_name())?))
+        })
+        .collect()
+}
 
-    let mut transaction = store.begin()?;
-    let row_id = transaction.insert_row(relation.id, &bytes)?;
-    for index_relation in index_relations {
-        let index_storage = index_relation.index_storage().ok_or(
-            DbError::InternalInvariant("index relation without index storage"),
-        )?;
-        let column_index = resolve_column_index(&relation, index_storage.column_name())?;
-        if let Some(key) = index_key_from_value(&values[column_index])? {
-            transaction.insert_index_entry(index_relation.id, key, row_id)?;
+fn insert_indexed<F: VfsFile>(
+    tx: &mut Transaction<'_, F>,
+    relation: &RelationInfo,
+    indexes: &[(rdbms_core::RelationId, usize)],
+    values: &[Value],
+) -> DbResult<()> {
+    let row = tx.insert_row(relation.id, &encode_row(values)?)?;
+    for &(index_id, column) in indexes {
+        if let Some(key) = index_key_from_value(&values[column])? {
+            tx.insert_index_entry(index_id, key, row)?;
         }
     }
-    transaction.commit()?;
-    Ok(ExecResult::StatementComplete { rows_affected: 1 })
+    Ok(())
+}
+
+fn execute_change<F: VfsFile>(
+    store: &mut TransactionalStore<F>,
+    table: &str,
+    selection: Option<&Selection>,
+    assignment: Option<(String, Value)>,
+) -> DbResult<ExecResult> {
+    let relation = lookup_relation(store, table)?.clone();
+    let assignment = match assignment {
+        Some((column, value)) => {
+            let i = resolve_column_index(&relation, &column)?;
+            Some((i, coerce_value(&relation.columns[i], value)?))
+        }
+        None => None,
+    };
+    let indexes = table_indexes(store, &relation)?;
+    // Freeze target row ids before mutation: an UPDATE may move a row or change its key.
+    let rows = matching_rows(store, &relation, selection)?;
+    let rows_affected = rows.len() as u64;
+    if !rows.is_empty() {
+        let mut tx = store.begin()?;
+        for (row_id, mut values) in rows {
+            for &(index_id, column) in &indexes {
+                if let Some(key) = index_key_from_value(&values[column])? {
+                    tx.remove_index_entry(index_id, &key, row_id)?;
+                }
+            }
+            tx.delete_row(relation.id, row_id)?;
+            if let Some((column, value)) = &assignment {
+                values[*column] = value.clone();
+                insert_indexed(&mut tx, &relation, &indexes, &values)?;
+            }
+        }
+        tx.commit()?;
+    }
+    Ok(ExecResult::StatementComplete { rows_affected })
 }
 
 fn execute_create_index<F: VfsFile>(
@@ -353,29 +452,15 @@ fn execute_select<F: VfsFile>(
 ) -> DbResult<ExecResult> {
     let relation = lookup_relation(store, table)?.clone();
     let projected_indexes = resolve_projection(&relation, projection)?;
-    let selection_index = match selection {
-        Some(selection) => Some(resolve_column_index(&relation, &selection.column)?),
-        None => None,
-    };
-
-    let candidate_rows = candidate_rows(store, &relation, selection)?;
-    let mut rows = Vec::new();
-    for heap_row in candidate_rows {
-        let values = decode_row(&heap_row.bytes)?;
-        validate_row_width(&relation, &values)?;
-
-        if let (Some(index), Some(selection)) = (selection_index, selection) {
-            if !sql_values_equal(&values[index], &selection.value) {
-                continue;
-            }
-        }
-
-        let mut output_row = Vec::with_capacity(projected_indexes.len());
-        for index in &projected_indexes {
-            output_row.push(values[*index].clone());
-        }
-        rows.push(output_row);
-    }
+    let rows = matching_rows(store, &relation, selection)?
+        .into_iter()
+        .map(|(_, values)| {
+            projected_indexes
+                .iter()
+                .map(|&i| values[i].clone())
+                .collect()
+        })
+        .collect();
 
     let columns = projected_indexes
         .iter()
@@ -386,6 +471,25 @@ fn execute_select<F: VfsFile>(
         .collect();
 
     Ok(ExecResult::Query { columns, rows })
+}
+
+fn matching_rows<F: VfsFile>(
+    store: &mut TransactionalStore<F>,
+    relation: &RelationInfo,
+    selection: Option<&Selection>,
+) -> DbResult<Vec<(rdbms_core::RowId, Vec<Value>)>> {
+    let predicate = selection
+        .map(|s| resolve_column_index(relation, &s.column).map(|i| (i, &s.value)))
+        .transpose()?;
+    let mut matches = Vec::new();
+    for row in candidate_rows(store, relation, selection)? {
+        let values = decode_row(&row.bytes)?;
+        validate_row_width(relation, &values)?;
+        if predicate.map_or(true, |(i, literal)| sql_values_equal(&values[i], literal)) {
+            matches.push((row.row_id, values));
+        }
+    }
+    Ok(matches)
 }
 
 fn candidate_rows<F: VfsFile>(
@@ -420,6 +524,7 @@ fn lookup_relation<'a, F: VfsFile>(
     store
         .catalog()
         .relation_by_name(table)
+        .filter(|r| r.is_heap_table())
         .ok_or(DbError::User(format!("unknown relation: {table}")))
 }
 
@@ -774,12 +879,33 @@ impl Parser {
             }
         } else if self.consume_keyword("INSERT") {
             self.parse_insert()
+        } else if self.consume_keyword("UPDATE") {
+            let table = normalize_identifier(self.expect_identifier("table name")?);
+            self.expect_keyword("SET")?;
+            let column = normalize_identifier(self.expect_identifier("column name")?);
+            self.expect_token(Token::Eq, "expected '=' in SET")?;
+            let value = self.parse_literal()?;
+            Ok(Statement::Update {
+                table,
+                column,
+                value,
+                selection: self.parse_where()?,
+            })
+        } else if self.consume_keyword("DELETE") {
+            self.expect_keyword("FROM")?;
+            let table = normalize_identifier(self.expect_identifier("table name")?);
+            Ok(Statement::Delete {
+                table,
+                selection: self.parse_where()?,
+            })
         } else if self.consume_keyword("LOAD") {
             self.parse_load_extension()
         } else if self.consume_keyword("SELECT") {
             self.parse_select()
         } else {
-            Err(DbError::User("expected CREATE, INSERT, LOAD or SELECT".to_string()))
+            Err(DbError::User(
+                "expected CREATE, INSERT, UPDATE, DELETE, LOAD or SELECT".to_string(),
+            ))
         }
     }
 
@@ -817,6 +943,24 @@ impl Parser {
         self.expect_keyword("INTO")?;
         let table = normalize_identifier(self.expect_identifier("table name")?);
         self.expect_keyword("VALUES")?;
+        let first = self.parse_values()?;
+        if !self.consume_token(&Token::Comma) {
+            return Ok(Statement::Insert {
+                table,
+                values: first,
+            });
+        }
+        let mut rows = vec![first];
+        loop {
+            rows.push(self.parse_values()?);
+            if !self.consume_token(&Token::Comma) {
+                break;
+            }
+        }
+        Ok(Statement::InsertMany { table, rows })
+    }
+
+    fn parse_values(&mut self) -> DbResult<Vec<Value>> {
         self.expect_token(Token::LParen, "expected '(' before VALUES list")?;
 
         let mut values = Vec::new();
@@ -831,7 +975,7 @@ impl Parser {
             }
         }
 
-        Ok(Statement::Insert { table, values })
+        Ok(values)
     }
 
     fn parse_load_extension(&mut self) -> DbResult<Statement> {
@@ -861,22 +1005,23 @@ impl Parser {
 
         self.expect_keyword("FROM")?;
         let table = normalize_identifier(self.expect_identifier("table name")?);
-        let selection = if self.consume_keyword("WHERE") {
-            let column = normalize_identifier(self.expect_identifier("predicate column")?);
-            self.expect_token(Token::Eq, "expected '=' in WHERE predicate")?;
-            Some(Selection {
-                column,
-                value: self.parse_literal()?,
-            })
-        } else {
-            None
-        };
-
         Ok(Statement::Select {
             projection,
             table,
-            selection,
+            selection: self.parse_where()?,
         })
+    }
+
+    fn parse_where(&mut self) -> DbResult<Option<Selection>> {
+        if !self.consume_keyword("WHERE") {
+            return Ok(None);
+        }
+        let column = normalize_identifier(self.expect_identifier("predicate column")?);
+        self.expect_token(Token::Eq, "expected '=' in WHERE predicate")?;
+        Ok(Some(Selection {
+            column,
+            value: self.parse_literal()?,
+        }))
     }
 
     fn parse_select_function(&mut self) -> DbResult<Statement> {

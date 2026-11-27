@@ -16,7 +16,7 @@ Transactions v0 нужны, чтобы catalog/heap/index изменения п�
 
 - `CatalogStore`;
 - `WalWriter`;
-- счётчиком `TxId`;
+- максимумом использованного `TxId` в WAL, включая незавершённые и отменённые транзакции;
 - флагом active writer.
 
 `Transaction` содержит:
@@ -25,6 +25,8 @@ Transactions v0 нужны, чтобы catalog/heap/index изменения п�
 - рабочую копию catalog;
 - dirty-page staging map;
 - состояние `Active/Committed/RolledBack`.
+
+`open_transactional_store` сначала проверяет WAL, применяет зафиксированные страницы и затем открывает каталог. Обычному клиенту достаточно этого вызова. После ошибки записи при commit закройте store, откройте его заново и проверьте результат операции. Если WAL уже сохранил commit, повторная вставка может создать дубликат.
 
 ## 3. Dirty-page staging
 

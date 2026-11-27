@@ -6,16 +6,16 @@
 //! drops staged pages, so uncommitted inserts and table creates do not reach the
 //! data file through this API.
 
-use rdbms_catalog::{open_catalog_store, Catalog, CatalogStore, ColumnDef, HeapRow, CATALOG_PAGE_ID};
+use rdbms_catalog::{Catalog, CatalogStore, ColumnDef, HeapRow, CATALOG_PAGE_ID};
 use rdbms_core::{DbError, DbResult, PageId, RelationId, RowId, SlotId, TxId};
 use rdbms_index::{self, BPlusTreePageStore, IndexKey};
 use rdbms_page::{Page, PageType};
-use rdbms_vfs::{Vfs, VfsFile};
+use rdbms_vfs::{open_page_file, Vfs, VfsFile};
 use rdbms_wal::{WalRecordKind, WalWriter};
 use std::collections::BTreeMap;
 use std::path::Path;
 
-/// First transaction id produced by a newly opened transaction store.
+/// First transaction id produced with an empty WAL stream.
 pub const FIRST_TX_ID: TxId = TxId(1);
 
 /// Runtime state for a transaction handle.
@@ -33,7 +33,7 @@ pub enum TransactionState {
 pub struct TransactionalStore<F: VfsFile> {
     store: CatalogStore<F>,
     wal: WalWriter<F>,
-    next_tx_id: u64,
+    needs_recovery: bool,
     active_writer: bool,
 }
 
@@ -43,7 +43,7 @@ impl<F: VfsFile> TransactionalStore<F> {
         Self {
             store,
             wal,
-            next_tx_id: FIRST_TX_ID.0,
+            needs_recovery: false,
             active_writer: false,
         }
     }
@@ -55,11 +55,13 @@ impl<F: VfsFile> TransactionalStore<F> {
 
     /// Scan committed heap rows for a relation.
     pub fn full_scan(&self, relation_id: RelationId) -> DbResult<Vec<HeapRow>> {
+        self.check_ready()?;
         self.store.full_scan(relation_id)
     }
 
     /// Read one committed heap row by physical row id.
     pub fn read_row(&self, relation_id: RelationId, row_id: RowId) -> DbResult<Option<HeapRow>> {
+        self.check_ready()?;
         self.store.read_row(relation_id, row_id)
     }
 
@@ -69,6 +71,7 @@ impl<F: VfsFile> TransactionalStore<F> {
         index_relation_id: RelationId,
         key: &IndexKey,
     ) -> DbResult<Vec<RowId>> {
+        self.check_ready()?;
         let root_page_id = self
             .store
             .catalog()
@@ -93,9 +96,16 @@ impl<F: VfsFile> TransactionalStore<F> {
             ));
         }
 
-        let tx_id = self.allocate_tx_id()?;
+        self.check_ready()?;
+        let tx_id = TxId(
+            self.wal
+                .max_tx_id()
+                .checked_add(1)
+                .ok_or_else(|| DbError::User("transaction id overflow".into()))?,
+        );
         self.active_writer = true;
         if let Err(error) = self.wal.append(WalRecordKind::BeginTx { tx_id }) {
+            self.needs_recovery = true;
             self.active_writer = false;
             return Err(error);
         }
@@ -150,8 +160,10 @@ impl<F: VfsFile> TransactionalStore<F> {
 
     /// Force both database and WAL files through their VFS sync boundaries.
     pub fn sync_data(&mut self) -> DbResult<()> {
-        self.store.sync_data()?;
-        self.wal.sync_data()
+        self.check_ready()?;
+        let result = self.wal.sync_data().and_then(|_| self.store.sync_data());
+        self.needs_recovery = result.is_err();
+        result
     }
 
     /// Consume the handle and return the catalog store plus WAL writer.
@@ -159,13 +171,14 @@ impl<F: VfsFile> TransactionalStore<F> {
         (self.store, self.wal)
     }
 
-    fn allocate_tx_id(&mut self) -> DbResult<TxId> {
-        let tx_id = self.next_tx_id;
-        self.next_tx_id = self
-            .next_tx_id
-            .checked_add(1)
-            .ok_or(DbError::User("transaction id overflow".to_string()))?;
-        Ok(TxId(tx_id))
+    /// Check whether an earlier I/O failure requires closing and reopening this store.
+    pub fn check_ready(&self) -> DbResult<()> {
+        if self.needs_recovery {
+            return Err(DbError::Retryable(
+                "close and reopen the database after a failed write".into(),
+            ));
+        }
+        Ok(())
     }
 
     fn finish_writer(&mut self) {
@@ -182,9 +195,13 @@ pub fn open_transactional_store<V>(
 where
     V: Vfs,
 {
-    let store = open_catalog_store(vfs, data_path)?;
-    let wal_file = vfs.open_database(wal_path.as_ref())?;
-    let wal = WalWriter::new(wal_file)?;
+    if data_path.as_ref() == wal_path.as_ref() {
+        return Err(DbError::User("data and WAL require separate paths".into()));
+    }
+    let (wal, records) = WalWriter::open_scanned(vfs.open_database(wal_path.as_ref())?)?;
+    let data = open_page_file(vfs, data_path)?;
+    let recovered = rdbms_recovery::recover_records(data, &records)?;
+    let store = CatalogStore::open(recovered.into_page_file())?;
     Ok(TransactionalStore::new(store, wal))
 }
 
@@ -319,6 +336,43 @@ impl<'a, F: VfsFile> Transaction<'a, F> {
         Ok(RowId { page_id, slot_id })
     }
 
+    /// Delete one live heap row, reclaiming its payload space.
+    pub fn delete_row(&mut self, relation_id: RelationId, row_id: RowId) -> DbResult<()> {
+        self.ensure_active()?;
+        if !self.heap_pages(relation_id)?.contains(&row_id.page_id) {
+            return Err(DbError::User("row does not belong to table".into()));
+        }
+        let mut page = self.load_page(row_id.page_id)?;
+        if !page.delete_record(row_id.slot_id)? {
+            return Err(DbError::Corruption("expected live heap row".into()));
+        }
+        page.compact()?;
+        self.dirty_pages.insert(row_id.page_id, page);
+        Ok(())
+    }
+
+    /// Remove the exact indexed row, preserving duplicate keys.
+    pub fn remove_index_entry(
+        &mut self,
+        index_id: RelationId,
+        key: &IndexKey,
+        row_id: RowId,
+    ) -> DbResult<()> {
+        self.ensure_active()?;
+        let root = self
+            .working_catalog
+            .relation_by_id(index_id)
+            .and_then(|r| r.index_storage())
+            .ok_or(DbError::InternalInvariant("expected index relation"))?
+            .root_page_id();
+        rdbms_index::remove(
+            &mut TransactionIndexPageStore { transaction: self },
+            root,
+            key,
+            row_id,
+        )
+    }
+
     /// Scan heap rows visible inside this transaction.
     pub fn full_scan(&self, relation_id: RelationId) -> DbResult<Vec<HeapRow>> {
         self.ensure_active()?;
@@ -355,6 +409,7 @@ impl<'a, F: VfsFile> Transaction<'a, F> {
     /// Commit staged pages: WAL full-page images, WAL sync, data write, data sync.
     pub fn commit(mut self) -> DbResult<()> {
         self.ensure_active()?;
+        self.manager.needs_recovery = true;
         for page in self.dirty_pages.values() {
             self.manager
                 .wal
@@ -369,7 +424,10 @@ impl<'a, F: VfsFile> Transaction<'a, F> {
             self.manager.store.page_file_mut().write_page(page)?;
         }
         self.manager.store.sync_data()?;
-        self.manager.store.replace_catalog(self.working_catalog.clone());
+        self.manager
+            .store
+            .replace_catalog(self.working_catalog.clone());
+        self.manager.needs_recovery = false;
         self.state = TransactionState::Committed;
         self.manager.finish_writer();
         Ok(())
@@ -383,6 +441,7 @@ impl<'a, F: VfsFile> Transaction<'a, F> {
             .wal
             .append(WalRecordKind::AbortTx { tx_id: self.tx_id })
             .and_then(|_| self.manager.wal.sync_data());
+        self.manager.needs_recovery = result.is_err();
         self.dirty_pages.clear();
         self.state = TransactionState::RolledBack;
         self.manager.finish_writer();
@@ -484,7 +543,7 @@ impl<'a, F: VfsFile> BPlusTreePageStore for CommittedIndexPageStore<'a, F> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use rdbms_recovery::{open_database, DatabasePaths};
+    use rdbms_recovery::DatabasePaths;
     use rdbms_vfs::StdVfs;
     use std::path::PathBuf;
     use std::time::{SystemTime, UNIX_EPOCH};
@@ -593,14 +652,102 @@ mod tests {
 
         std::fs::remove_file(paths.data_path())?;
 
-        let recovered = open_database(&vfs, &paths)?;
-        let store = CatalogStore::open(recovered.into_page_file())?;
+        let store = open_transactional_store(&vfs, paths.data_path(), paths.wal_path())?;
         let rows = store.full_scan(relation_id)?;
 
         assert_eq!(rows.len(), 1);
         assert_eq!(rows[0].bytes, b"committed through wal".to_vec());
 
         cleanup_database_paths(paths);
+        Ok(())
+    }
+
+    #[test]
+    fn reopen_allocates_above_unfinished_and_aborted_transactions() -> DbResult<()> {
+        let paths = temp_database_paths("identity");
+        let vfs = StdVfs::new();
+        for (id, rollback) in [(17, true), (19, false)] {
+            let mut wal = WalWriter::new(vfs.open_database(paths.wal_path())?)?;
+            wal.append(WalRecordKind::BeginTx { tx_id: TxId(id) })?;
+            if rollback {
+                wal.append(WalRecordKind::AbortTx { tx_id: TxId(id) })?;
+            }
+            wal.sync_data()?;
+        }
+        for expected in [20, 21] {
+            let mut store = open_transactional_store(&vfs, paths.data_path(), paths.wal_path())?;
+            let tx = store.begin()?;
+            assert_eq!(tx.tx_id(), TxId(expected));
+            tx.rollback()?;
+        }
+        cleanup_database_paths(paths);
+        Ok(())
+    }
+
+    #[test]
+    fn failed_data_install_requires_reopen_and_recovers_committed_row() -> DbResult<()> {
+        use rdbms_vfs::StdVfsFile;
+        use std::cell::Cell;
+        use std::rc::Rc;
+
+        struct FaultFile {
+            inner: StdVfsFile,
+            fail_write: Rc<Cell<bool>>,
+            data: bool,
+        }
+        impl VfsFile for FaultFile {
+            fn read_exact_at(&self, pos: u64, buf: &mut [u8]) -> DbResult<()> {
+                self.inner.read_exact_at(pos, buf)
+            }
+            fn write_all_at(&mut self, pos: u64, buf: &[u8]) -> DbResult<()> {
+                if self.data && self.fail_write.replace(false) {
+                    return Err(std::io::Error::other("injected data write failure").into());
+                }
+                self.inner.write_all_at(pos, buf)
+            }
+            fn len(&self) -> DbResult<u64> {
+                self.inner.len()
+            }
+            fn sync_data(&mut self) -> DbResult<()> {
+                self.inner.sync_data()
+            }
+        }
+        struct FaultVfs {
+            paths: DatabasePaths,
+            fail_write: Rc<Cell<bool>>,
+        }
+        impl Vfs for FaultVfs {
+            type File = FaultFile;
+            fn open_database(&self, path: &Path) -> DbResult<FaultFile> {
+                Ok(FaultFile {
+                    inner: StdVfs::new().open_database(path)?,
+                    fail_write: self.fail_write.clone(),
+                    data: path == self.paths.data_path(),
+                })
+            }
+        }
+
+        let vfs = FaultVfs {
+            paths: temp_database_paths("failed_install"),
+            fail_write: Rc::default(),
+        };
+        let open = || open_transactional_store(&vfs, vfs.paths.data_path(), vfs.paths.wal_path());
+        let mut store = open()?;
+        let id = store.create_table_autocommit("t", vec![ColumnDef::new("v", "bytes")])?;
+        vfs.fail_write.set(true);
+        assert!(matches!(
+            store.insert_row_autocommit(id, b"once"),
+            Err(DbError::Io(_))
+        ));
+        assert!(store.begin().is_err());
+        assert!(store.full_scan(id).is_err());
+        drop(store);
+        let recovered = open()?;
+        let rows = recovered.full_scan(id)?;
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].bytes, b"once");
+        drop(recovered);
+        cleanup_database_paths(vfs.paths);
         Ok(())
     }
 

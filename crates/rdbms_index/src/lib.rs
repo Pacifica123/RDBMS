@@ -3,7 +3,7 @@
 //! Stage 8 keeps the index deliberately small. Nodes are stored as ordinary
 //! `PageType::Index` slotted pages with one encoded node record in slot 0. The
 //! tree supports equality lookup and append-time insert of `(key, RowId)` pairs.
-//! There is no delete, no uniqueness enforcement and no MVCC visibility logic.
+//! Removal preserves separator bounds. Uniqueness and MVCC visibility are outside this layer.
 
 use rdbms_core::{DbError, DbResult, PageId, RowId, SlotId};
 use rdbms_page::{Page, PageType};
@@ -118,6 +118,42 @@ pub fn lookup<S: BPlusTreePageStore>(
         match next_leaf {
             Some(next_page_id) => leaf_page_id = next_page_id,
             None => return Ok(row_ids),
+        }
+    }
+}
+
+/// Remove one exact pair. Separators remain valid lower/upper routing bounds
+/// even if deletion empties a leaf. Leaf merging can be added independently.
+pub fn remove<S: BPlusTreePageStore>(
+    store: &mut S,
+    root: PageId,
+    key: &IndexKey,
+    row_id: RowId,
+) -> DbResult<()> {
+    let mut id = find_leaf(store, root, key)?;
+    loop {
+        let page = store.load_page(id)?;
+        let BTreeNode::Leaf {
+            next_leaf,
+            mut entries,
+        } = node_from_page(&page)?
+        else {
+            return Err(DbError::Corruption("expected index leaf".into()));
+        };
+        if let Some(pos) = entries
+            .iter()
+            .position(|entry| &entry.key == key && entry.row_id == row_id)
+        {
+            entries.remove(pos);
+            return store.store_page(node_to_page(id, &BTreeNode::Leaf { next_leaf, entries })?);
+        }
+        match next_leaf {
+            Some(next) if entries.last().map_or(true, |entry| &entry.key <= key) => id = next,
+            _ => {
+                return Err(DbError::Corruption(
+                    "index entry missing for live heap row".into(),
+                ))
+            }
         }
     }
 }

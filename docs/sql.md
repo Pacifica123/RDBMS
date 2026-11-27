@@ -12,7 +12,9 @@
 
 ```sql
 CREATE TABLE name (column TYPE, ...);
-INSERT INTO name VALUES (literal, ...);
+INSERT INTO name VALUES (literal, ...) [, (literal, ...) ...];
+UPDATE name SET column = literal [WHERE column = literal];
+DELETE FROM name [WHERE column = literal];
 CREATE INDEX index_name ON table_name(column_name);
 LOAD EXTENSION stdlib;
 SELECT function(literal, ...);
@@ -92,7 +94,8 @@ Executor напрямую вызывает `TransactionalStore`:
 
 ```text
 CREATE TABLE  -> create_table_autocommit
-INSERT        -> insert_row_autocommit + index maintenance
+INSERT        -> один commit для всех VALUES, heap и индексов
+UPDATE/DELETE -> фиксированный набор RowId, изменение heap и всех индексов в одной транзакции
 CREATE INDEX  -> create_index_autocommit
 LOAD EXTENSION -> load_extension_autocommit
 SELECT        -> full scan или equality index lookup
@@ -106,7 +109,7 @@ SELECT func   -> static extension registry call
 Пока нет:
 
 - `BEGIN`, `COMMIT`, `ROLLBACK` в SQL;
-- `UPDATE`, `DELETE`, `DROP TABLE`;
+- `DROP TABLE`;
 - `ALTER TABLE`;
 - `JOIN`;
 - `ORDER BY`, `GROUP BY`, aggregate functions;
@@ -130,7 +133,7 @@ SELECT func   -> static extension registry call
 3. добавить prepared statements и params;
 4. добавить logical plan;
 5. добавить physical executor nodes;
-6. добавить UPDATE/DELETE;
+6. расширить SET на несколько колонок и выражения;
 7. добавить SQL-visible transactions;
 8. добавить optimizer только после стабильных operators.
 ```

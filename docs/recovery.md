@@ -23,10 +23,12 @@ uncommitted изменения не становятся видимыми;
 2. открыть WAL file через VFS;
 3. прочитать WAL с offset 0;
 4. проверить WAL envelope/checksum/LSN;
-5. найти committed tx_id;
-6. применить PageImage только для committed tx_id;
+5. определить зафиксированные образы в границах каждого экземпляра транзакции;
+6. применить выбранные PageImage в порядке LSN;
 7. вернуть PageFile для дальнейшего открытия CatalogStore/TransactionalStore.
 ```
+
+`open_transactional_store` выполняет тот же redo перед чтением или начальной записью каталога. Страницы принимаются только после проверки WAL.
 
 Это redo-only recovery. Оно не делает undo, не строит MVCC snapshot и не выполняет логическую перестройку таблиц.
 

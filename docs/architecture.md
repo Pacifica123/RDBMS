@@ -94,7 +94,9 @@ Rollback просто выбрасывает staged pages и пишет `AbortTx
 
 ```text
 CREATE TABLE name (column TYPE, ...)
-INSERT INTO name VALUES (literal, ...)
+INSERT INTO name VALUES (literal, ...), ...
+UPDATE name SET column = literal [WHERE column = literal]
+DELETE FROM name [WHERE column = literal]
 CREATE INDEX name ON table(column)
 LOAD EXTENSION stdlib
 SELECT function(literal, ...)
@@ -102,7 +104,7 @@ SELECT * FROM name [WHERE column = literal]
 SELECT column, ... FROM name [WHERE column = literal]
 ```
 
-Нет binder-а, optimizer-а, prepared statements, SQL transactions, `JOIN`, `UPDATE`, `DELETE` и полноценного operator tree.
+Нет binder-а, optimizer-а, prepared statements, многооператорных SQL-транзакций, `JOIN` и полноценного operator tree.
 
 ### `rdbms_index`
 
@@ -128,7 +130,7 @@ Android native-library smoke crate. Он собирается как `rlib` и `
 
 ### `rdbms_cli`
 
-Пока это тонкая CLI-заглушка. Настоящий shell не является ближайшим архитектурным приоритетом.
+Открывает пару data/WAL через `open_transactional_store`, выполняет SQL из терминала, файла или stdin. Примеры запуска и правила блокировки приведены в README.
 
 ## 4. Главные инварианты
 

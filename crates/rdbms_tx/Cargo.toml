@@ -13,8 +13,6 @@ rdbms_page = { path = "../rdbms_page" }
 rdbms_index = { path = "../rdbms_index" }
 rdbms_vfs = { path = "../rdbms_vfs" }
 rdbms_wal = { path = "../rdbms_wal" }
-
-[dev-dependencies]
 rdbms_recovery = { path = "../rdbms_recovery" }
 
 [lints]

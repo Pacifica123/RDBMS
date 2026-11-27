@@ -1,14 +1,14 @@
 {
   "schema": "devctl-version-v1",
-  "version": "0.10.0.2",
-  "semver": "0.10.0",
+  "version": "0.11.0.3",
+  "semver": "0.11.0",
   "major": 0,
-  "minor": 10,
+  "minor": 11,
   "micro": 0,
-  "quantum": 2,
+  "quantum": 3,
   "released": false,
-  "updatedAt": "2026-06-27T00:00:00Z",
-  "lastPatchId": "p000002-client-research-version-plan-v0-10-0-2",
+  "updatedAt": "2026-11-27T00:00:00Z",
+  "lastPatchId": "p000003-local-sql-v0-11-0-3",
   "lastPatchSha256": null,
-  "notes": "Документационный квант: добавлен вердикт по MVP-клиенту и версионный план ядра после анализа WAL/tx/recovery/write path."
+  "notes": "Локальный SQL CLI, атомарный DML и восстановление при стандартном открытии базы."
 }

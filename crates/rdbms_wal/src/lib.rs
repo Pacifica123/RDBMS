@@ -76,6 +76,17 @@ impl WalRecordKind {
         })
     }
 
+    /// Owner of a transactional record. Checkpoints have no owner.
+    pub fn tx_id(&self) -> Option<TxId> {
+        match self {
+            Self::BeginTx { tx_id }
+            | Self::PageImage { tx_id, .. }
+            | Self::CommitTx { tx_id }
+            | Self::AbortTx { tx_id } => Some(*tx_id),
+            Self::Checkpoint => None,
+        }
+    }
+
     fn metadata(&self) -> (u16, u64, u64) {
         match self {
             Self::BeginTx { tx_id } => (KIND_BEGIN_TX, tx_id.0, ABSENT_ID),
@@ -154,16 +165,40 @@ impl LsnAllocator {
 pub struct WalWriter<F: VfsFile> {
     file: F,
     allocator: LsnAllocator,
+    max_tx_id: u64,
 }
 
 impl<F: VfsFile> WalWriter<F> {
     /// Open a writer at the current end of `file`.
     pub fn new(file: F) -> DbResult<Self> {
-        let len = file.len()?;
-        Ok(Self {
-            file,
-            allocator: LsnAllocator::new(Lsn(len)),
-        })
+        Ok(Self::open_scanned(file)?.0)
+    }
+
+    /// Validate the log once and retain the records for the recovery pass.
+    pub fn open_scanned(file: F) -> DbResult<(Self, Vec<WalRecord>)> {
+        let reader = WalReader::new(file);
+        let records = reader.read_all()?;
+        let max_tx_id = records
+            .iter()
+            .filter_map(|r| r.kind.tx_id())
+            .map(|t| t.0)
+            .max()
+            .unwrap_or(0);
+        let file = reader.into_inner();
+        let allocator = LsnAllocator::new(Lsn(file.len()?));
+        Ok((
+            Self {
+                file,
+                allocator,
+                max_tx_id,
+            },
+            records,
+        ))
+    }
+
+    /// Highest transaction id observed in the retained stream.
+    pub fn max_tx_id(&self) -> u64 {
+        self.max_tx_id
     }
 
     /// Return the next record LSN.
@@ -178,6 +213,9 @@ impl<F: VfsFile> WalWriter<F> {
         let record = WalRecord { lsn, kind };
         let bytes = record.encode()?;
         self.file.write_all_at(lsn.0, &bytes)?;
+        if let Some(id) = record.kind.tx_id() {
+            self.max_tx_id = self.max_tx_id.max(id.0);
+        }
         Ok(lsn)
     }
 
@@ -218,9 +256,15 @@ impl<F: VfsFile> WalReader<F> {
             let mut header = [0_u8; WAL_HEADER_SIZE];
             self.file.read_exact_at(offset, &mut header)?;
             let payload_len = u64::from(read_u32(&header, OFF_PAYLOAD_LEN));
-            let record_len = (WAL_HEADER_SIZE as u64)
-                .checked_add(payload_len)
-                .ok_or(DbError::Corruption("wal record length overflow".to_string()))?;
+            if payload_len > PAGE_SIZE as u64 {
+                return Err(DbError::Corruption("wal payload exceeds one page".into()));
+            }
+            let record_len =
+                (WAL_HEADER_SIZE as u64)
+                    .checked_add(payload_len)
+                    .ok_or(DbError::Corruption(
+                        "wal record length overflow".to_string(),
+                    ))?;
 
             if remaining < record_len {
                 return Err(truncated_wal(offset, remaining));
@@ -279,42 +323,35 @@ pub fn redo_committed_page_images<R>(records: &[WalRecord], redo: &mut R) -> DbR
 where
     R: PageImageRedo,
 {
+    // A terminal marker applies backwards only to its own transaction instance.
+    // Older writers reused ids across opens. Cross BEGIN and the same numeric
+    // id refers to an independent instance. Replay selected images in log order.
     let mut committed = HashSet::new();
-    let mut aborted = HashSet::new();
-
-    for record in records {
+    let mut images = Vec::new();
+    for record in records.iter().rev() {
         match &record.kind {
             WalRecordKind::CommitTx { tx_id } => {
                 committed.insert(*tx_id);
             }
-            WalRecordKind::AbortTx { tx_id } => {
-                aborted.insert(*tx_id);
+            WalRecordKind::BeginTx { tx_id } | WalRecordKind::AbortTx { tx_id } => {
+                committed.remove(tx_id);
             }
-            WalRecordKind::BeginTx { .. }
-            | WalRecordKind::PageImage { .. }
-            | WalRecordKind::Checkpoint => {}
+            WalRecordKind::PageImage {
+                tx_id,
+                page_id,
+                image,
+            } if committed.contains(tx_id) => {
+                let page = Page::from_bytes(**image)?;
+                if page.header()?.page_id != *page_id {
+                    return Err(DbError::Corruption("wal page image id mismatch".into()));
+                }
+                images.push((record.lsn, *tx_id, *page_id, image.as_ref()));
+            }
+            _ => {}
         }
     }
-
-    for record in records {
-        if let WalRecordKind::PageImage {
-            tx_id,
-            page_id,
-            image,
-        } = &record.kind
-        {
-            if committed.contains(tx_id) && !aborted.contains(tx_id) {
-                let page = Page::from_bytes(*image.as_ref())?;
-                let header = page.header()?;
-                if header.page_id != *page_id {
-                    return Err(DbError::Corruption(format!(
-                        "wal page image id mismatch: record={}, image={}",
-                        page_id.0, header.page_id.0
-                    )));
-                }
-                redo.redo_page_image(record.lsn, *tx_id, *page_id, image.as_ref())?;
-            }
-        }
+    for (lsn, tx_id, page_id, image) in images.into_iter().rev() {
+        redo.redo_page_image(lsn, tx_id, page_id, image)?;
     }
 
     Ok(())
@@ -649,6 +686,41 @@ mod tests {
 
         assert_eq!(sink.redone.len(), 1);
         assert_eq!(sink.redone[0], (Lsn(40), TxId(1), PageId(10)));
+        Ok(())
+    }
+
+    #[test]
+    fn repeated_legacy_id_is_scoped_to_its_own_begin() -> DbResult<()> {
+        let tx_id = TxId(1);
+        let mut records = Vec::new();
+        for (id, end) in [
+            (8, Some(true)),
+            (9, Some(false)),
+            (10, None),
+            (11, Some(true)),
+            (12, None),
+        ] {
+            let page = Page::new(PageId(id), PageType::Heap);
+            let mut append = |kind| {
+                records.push(WalRecord {
+                    lsn: Lsn(records.len() as u64),
+                    kind,
+                })
+            };
+            append(WalRecordKind::BeginTx { tx_id });
+            append(WalRecordKind::page_image(tx_id, &page)?);
+            match end {
+                Some(true) => append(WalRecordKind::CommitTx { tx_id }),
+                Some(false) => append(WalRecordKind::AbortTx { tx_id }),
+                None => {}
+            }
+        }
+        let mut sink = VecRedo::default();
+        redo_committed_page_images(&records, &mut sink)?;
+        assert_eq!(
+            sink.redone.iter().map(|entry| entry.2).collect::<Vec<_>>(),
+            [PageId(8), PageId(11)]
+        );
         Ok(())
     }
 

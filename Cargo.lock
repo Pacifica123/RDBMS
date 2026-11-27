@@ -25,6 +25,8 @@ version = "0.1.0"
 dependencies = [
  "rdbms_core",
  "rdbms_sql",
+ "rdbms_tx",
+ "rdbms_vfs",
 ]
 
 [[package]]

@@ -166,11 +166,12 @@ SELECT name FROM users WHERE id = 1;
 
 может использовать index lookup, если predicate подходит под `column = literal` и тип literal можно превратить в `IndexKey`.
 
+`UPDATE` и `DELETE` удаляют точную пару `(key, RowId)`, включая случай одинаковых ключей в соседних листьях. Пустой лист остаётся в дереве, границы маршрутизации сохраняются.
+
 ## 11. Ограничения
 
 Пока нет:
 
-- delete из индекса;
 - unique index;
 - range scan в SQL;
 - composite keys;

@@ -6,3 +6,6 @@
 *.dbonrs
 .env
 .env.*
+
+*.wal
+*.rdbms-lock

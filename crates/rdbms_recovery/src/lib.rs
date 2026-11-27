@@ -8,7 +8,7 @@
 use rdbms_core::{DbResult, Lsn, PageId, TxId};
 use rdbms_page::{Page, PAGE_SIZE};
 use rdbms_vfs::{PageFile, Vfs, VfsFile};
-use rdbms_wal::{redo_committed_page_images, PageImageRedo, WalReader};
+use rdbms_wal::{redo_committed_page_images, PageImageRedo, WalReader, WalRecord};
 use std::path::{Path, PathBuf};
 
 /// Files that make up the current database-open boundary.
@@ -91,10 +91,18 @@ where
     F: VfsFile,
 {
     let records = WalReader::new(wal_file).read_all()?;
+    recover_records(page_file, &records)
+}
+
+/// Apply an already validated WAL scan before opening the catalog.
+pub fn recover_records<F: VfsFile>(
+    page_file: PageFile<F>,
+    records: &[WalRecord],
+) -> DbResult<RecoveredDatabase<F>> {
     let scanned_wal_records = records.len();
     let mut redo = PageFileRedo::new(page_file);
 
-    redo_committed_page_images(&records, &mut redo)?;
+    redo_committed_page_images(records, &mut redo)?;
     redo.page_file.sync_data()?;
 
     Ok(RecoveredDatabase {
